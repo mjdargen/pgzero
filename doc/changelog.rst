@@ -4,6 +4,15 @@ Changelog
 Pygame Zero Plus
 ----------------
 
+1.0.3
+~~~~~
+
+* ``level.rotate()`` takes a ``duration`` in seconds, and a ``tween`` like
+  ``animate()``, to show a tile map turning smoothly instead of all at once,
+  e.g. ``level.rotate(90, around=player, others=enemies, duration=0.5)``.
+  The map still only turns in quarter turns: it turns when the turn
+  finishes, and ``level.rotating`` is ``True`` until then.
+
 1.0.2
 ~~~~~
 

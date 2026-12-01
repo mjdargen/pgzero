@@ -22,6 +22,7 @@ import pygame
 
 from pgzero import loaders
 from pgzero.actor import Actor
+from pgzero.clock import Clock
 from pgzero.loaders import set_root
 from pgzero.tilemaps import (
     load_tile_map,
@@ -1377,6 +1378,191 @@ class RotateTest(TilemapTestBase):
             with self.assertRaises(TypeError):
                 self.level.rotate(90, around=around)
         self.assertEqual(self.level.angle, 0)
+
+
+class GradualRotateTest(TilemapTestBase):
+    """level.rotate(..., duration=...): the turn is shown gradually, and the
+    map itself turns a whole quarter turn when it finishes. Each test has a
+    clock of its own, ticked by hand."""
+
+    def setUp(self):
+        self.clock = Clock()
+        patcher = mock.patch("pgzero.clock.clock", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.level = load_tile_map("level")
+        self.ground = self.level["ground"]
+
+    def places(self, level=None):
+        level = level or self.level
+        return {map_pos(t): (t.topleft, t._build_transformed_surf()) for t in level["ground"]}
+
+    def assertSameMap(self, level, other):
+        mine, theirs = self.places(level), self.places(other)
+        self.assertEqual({k: v[0] for k, v in mine.items()}, {k: v[0] for k, v in theirs.items()})
+        for key, (_, image) in mine.items():
+            self.assertTrue(same_pixels(image, theirs[key][1]), key)
+        self.assertEqual((level.angle, level.x, level.y), (other.angle, other.x, other.y))
+
+    def turned_at_once(self, angle, around, others=()):
+        level = load_tile_map("level")
+        level.rotate(angle, around=around, others=others)
+        return level
+
+    def test_the_map_turns_when_the_turn_finishes(self):
+        before = self.places()
+        self.level.rotate(90, around=(30, 7), duration=0.5)
+        self.assertTrue(self.level.rotating)
+        self.clock.tick(0.4)
+        self.assertTrue(self.level.rotating)
+        self.assertEqual(self.level.angle, 0)
+        self.assertEqual({k: v[0] for k, v in self.places().items()}, {k: v[0] for k, v in before.items()})
+        self.clock.tick(0.1)
+        self.assertFalse(self.level.rotating)
+        self.assertSameMap(self.level, self.turned_at_once(90, (30, 7)))
+        self.assertEqual(self.clock._each_tick, [])
+
+    def test_others_are_carried_round_gradually(self):
+        enemy = Actor(pygame.Surface((4, 6)), center=(40, 10))
+        self.level.rotate(90, around=(0, 0), others=enemy, duration=1, tween="linear")
+        self.clock.tick(0.5)
+        r = math.hypot(40, 10)
+        x, y = enemy.pos
+        self.assertAlmostEqual(math.hypot(x, y), r)
+        self.assertAlmostEqual(math.degrees(math.atan2(-y, x)) - math.degrees(math.atan2(-10, 40)), 45)
+        self.assertEqual((enemy.width, enemy.height, enemy.angle), (4, 6, 0))
+        self.clock.tick(0.5)
+        self.assertEqual(enemy.pos, (10, -40))  # exactly where turning at once puts it
+
+    def test_others_moved_during_the_turn_stay_moved(self):
+        enemy = Actor(pygame.Surface((4, 6)), center=(40, 10))
+        self.level.rotate(90, around=(0, 0), others=[enemy], duration=1)
+        self.clock.tick(0.5)
+        enemy.y += 3
+        self.clock.tick(0.5)
+        self.assertEqual(enemy.pos, (13, -40))  # as if it was at (40, 13) before turning
+
+    def test_actor_turned_around_stays_put(self):
+        player = Actor(pygame.Surface((4, 6)), center=(40, 10))
+        self.level.rotate(90, around=player, others=[player], duration=1)
+        self.clock.tick(0.5)
+        self.assertEqual(player.pos, (40, 10))
+        self.clock.tick(0.5)
+        self.assertEqual(player.pos, (40, 10))
+        self.assertSameMap(self.level, self.turned_at_once(90, (40, 10)))
+
+    def test_turning_around_an_actor_that_moves(self):
+        """The map turns around wherever the actor is when the turn finishes."""
+        player = Actor(pygame.Surface((4, 6)), center=(40, 10))
+        self.level.rotate(-90, around=player, duration=1)
+        self.clock.tick(0.5)
+        player.x += 5
+        self.clock.tick(0.5)
+        self.assertSameMap(self.level, self.turned_at_once(-90, (45, 10)))
+
+    def test_scrolling_during_the_turn(self):
+        self.level.rotate(90, around=(0, 0), duration=1)
+        self.clock.tick(0.5)
+        self.level.x += 10
+        self.clock.tick(0.5)
+        expected = load_tile_map("level")
+        expected.x += 10
+        expected.rotate(90, around=(10, 0))
+        self.assertSameMap(self.level, expected)
+
+    def test_turning_again_finishes_the_turn_first(self):
+        self.level.rotate(90, around=(0, 0), duration=1)
+        self.clock.tick(0.5)
+        self.level.rotate(90, around=(0, 0), duration=1)
+        self.assertEqual(self.level.angle, 90)
+        self.assertTrue(self.level.rotating)
+        self.clock.tick(1)
+        self.assertSameMap(self.level, self.turned_at_once(180, (0, 0)))
+        self.assertEqual(self.clock._each_tick, [])
+
+    def test_no_duration_turns_at_once(self):
+        self.level.rotate(90, around=(0, 0), duration=0)
+        self.assertFalse(self.level.rotating)
+        self.assertEqual(self.level.angle, 90)
+
+    def test_a_whole_turn_spins_and_ends_where_it_started(self):
+        before = self.places()
+        self.level.rotate(360, around=(0, 0), duration=1)
+        self.clock.tick(0.5)
+        self.assertTrue(self.level.rotating)
+        self.clock.tick(0.5)
+        self.assertFalse(self.level.rotating)
+        self.assertEqual(self.level.angle, 0)
+        self.assertEqual({k: v[0] for k, v in self.places().items()}, {k: v[0] for k, v in before.items()})
+
+    def test_finishes_without_the_clock_calling_it(self):
+        """game.restart() clears the clock's handlers, but its time goes on."""
+        self.level.rotate(90, around=(0, 0), duration=1)
+        self.clock.clear()
+        self.clock.tick(1)
+        self.assertFalse(self.level.rotating)
+        self.assertEqual(self.level.angle, 90)
+
+    def test_paused_clock_pauses_the_turn(self):
+        self.level.rotate(90, around=(0, 0), duration=1)
+        # No ticks, like while the game is paused.
+        self.assertTrue(self.level.rotating)
+        self.assertEqual(self.level.angle, 0)
+
+    def test_bad_duration_and_tween(self):
+        for duration in ["1", True, None]:
+            with self.assertRaisesRegex(TypeError, "duration should be a number"):
+                self.level.rotate(90, around=(0, 0), duration=duration)
+        with self.assertRaisesRegex(ValueError, "0 or more"):
+            self.level.rotate(90, around=(0, 0), duration=-1)
+        with self.assertRaisesRegex(ValueError, "Did you mean 'accel_decel'"):
+            self.level.rotate(90, around=(0, 0), duration=1, tween="accel_decell")
+        with self.assertRaisesRegex(ValueError, "tween should be"):
+            self.level.rotate(90, around=(0, 0), duration=1, tween=5)
+        self.assertFalse(self.level.rotating)
+
+    def test_bad_rotate_leaves_a_turn_alone(self):
+        self.level.rotate(90, around=(0, 0), duration=1)
+        with self.assertRaises(ValueError):
+            self.level.rotate(45, around=(0, 0), duration=1)
+        self.assertTrue(self.level.rotating)
+        self.assertEqual(self.level.angle, 0)
+
+    def test_quarter_turn_error_suggests_a_duration(self):
+        with self.assertRaisesRegex(ValueError, "duration=0.5"):
+            self.level.rotate(45, around=(0, 0))
+
+    def draw(self, level, screen):
+        screen.fill((0, 0, 0, 0))
+        with mock.patch("pgzero.game.screen", screen):
+            level.draw()
+        return screen
+
+    def test_draws_the_map_turned_part_way(self):
+        """Halfway through a half turn, the map looks like it does turned a
+        quarter turn."""
+        self.level.rotate(180, around=(37, 21), duration=2, tween="linear")
+        self.clock.tick(1)
+        screen = self.draw(self.level, pygame.Surface((120, 90), pygame.SRCALPHA))
+        expected = self.draw(self.turned_at_once(90, (37, 21)), pygame.Surface((120, 90), pygame.SRCALPHA))
+        self.assertTrue(same_pixels(screen, expected))
+
+    def test_draws_parts_of_the_map_that_turn_onto_the_screen(self):
+        """The map is just above the screen, and turning it clockwise around
+        the screen's corner brings it onto the screen."""
+        screen = pygame.Surface((64, 64), pygame.SRCALPHA)
+        self.level.y = -32
+        self.assertEqual(pygame.mask.from_surface(self.draw(self.level, screen)).count(), 0)
+        self.level.rotate(-90, around=(0, 0), duration=1, tween="linear")
+        self.clock.tick(0.5)
+        self.assertGreater(pygame.mask.from_surface(self.draw(self.level, screen)).count(), 0)
+
+    def test_hidden_layers_arent_drawn_while_turning(self):
+        self.ground.visible = False
+        self.level.rotate(90, around=(30, 30), duration=1)
+        self.clock.tick(0.5)
+        screen = self.draw(self.level, pygame.Surface((64, 64), pygame.SRCALPHA))
+        self.assertEqual(pygame.mask.from_surface(screen).count(), 0)
 
 
 PROPERTIES_XML = """

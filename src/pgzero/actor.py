@@ -654,9 +654,7 @@ class Actor:
         # image, a transform or the rect's size does, so work it out once.
         offset = self._draw_offset
         if offset is None or offset[4] != r.w or offset[5] != r.h:
-            s = self._build_transformed_surf()
-            x, y = self._image_topleft()
-            offset = self._draw_offset = (x - r.x, y - r.y, s.get_width(), s.get_height(), r.w, r.h)
+            offset = self._find_draw_offset()
         x = r.x + offset[0]
         y = r.y + offset[1]
 
@@ -666,6 +664,15 @@ class Actor:
         if x >= width or y >= height or x + offset[2] <= 0 or y + offset[3] <= 0:
             return
         screen.blit(self._build_transformed_surf(), (x, y))
+
+    def _find_draw_offset(self):
+        """Work out and remember where the image goes compared to the rect:
+        (x, y, image width, image height, rect width, rect height)."""
+        r = self._rect
+        s = self._build_transformed_surf()
+        x, y = self._image_topleft()
+        self._draw_offset = (x - r.x, y - r.y, s.get_width(), s.get_height(), r.w, r.h)
+        return self._draw_offset
 
     @property
     def sprite(self):

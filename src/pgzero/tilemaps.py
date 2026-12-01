@@ -7,8 +7,10 @@ from collections.abc import Mapping, Sequence
 import pygame
 import xml.etree.ElementTree as ET
 
-from . import loaders
-from .actor import Actor, _set_angle, _set_flip, _set_opacity, _set_scale
+from . import clock, loaders
+from .actor import Actor, _set_angle, _set_flip, _set_opacity, _set_scale, rotate_vector
+from .animation import TWEEN_FUNCTIONS
+from .spellcheck import suggest
 
 FLIP_H = 0x80000000
 FLIP_V = 0x40000000
@@ -486,6 +488,30 @@ class TileLayer(Sequence):
                     continue
             tile.draw()
 
+    def _draw_shifted(self, target, dx, dy):
+        """Draw the layer onto the surface target, as if every tile were dx,
+        dy pixels further right and down. level.draw() uses this while the
+        map is turning, to draw parts of the map that are off the screen
+        now but come onto it as it turns."""
+        if not self.visible:
+            return
+        width, height = target.get_size()
+        blit = target.blit
+        for tile in self._tiles.values():
+            if not tile.visible:
+                continue
+            if tile._sprite is not None:
+                tile._update_animation()
+            r = tile._rect
+            offset = tile._draw_offset
+            if offset is None or offset[4] != r.w or offset[5] != r.h:
+                offset = tile._find_draw_offset()
+            x = r.x + offset[0] + dx
+            y = r.y + offset[1] + dy
+            if x >= width or y >= height or x + offset[2] <= 0 or y + offset[3] <= 0:
+                continue
+            blit(tile._build_transformed_surf(), (x, y))
+
     # Bookkeeping
 
     def _take(self, tile):
@@ -517,6 +543,47 @@ class TileLayer(Sequence):
             r.y += dy
 
 
+def _check_tween(tween):
+    """Return the tween function called tween, as used by animate()."""
+    try:
+        return TWEEN_FUNCTIONS[tween]
+    except (KeyError, TypeError):
+        pass
+    names = sorted(TWEEN_FUNCTIONS)
+    advice = f"tween should be the name of a tween, like 'accel_decel' or 'linear', not {tween!r}."
+    if isinstance(tween, str):
+        suggestions = suggest(tween, names)
+        if suggestions:
+            advice += f" Did you mean {suggestions[0]!r}?"
+    raise ValueError(advice + " The tweens are: " + ", ".join(names))
+
+
+class _Turn:
+    """A turn that rotate() is showing over duration seconds of the clock.
+
+    The map stays as it was until the turn finishes. Meanwhile draw() shows
+    it turned shown degrees around around (an Actor, or an (x, y) that
+    scrolls with the map), and each Actor in others is carried that far
+    round. For each of those, others holds [actor, where it is on the
+    unturned map, where it was last put].
+    """
+
+    def __init__(self, angle, around, others, duration, tween, game_clock):
+        self.angle = angle
+        self.around = around
+        self.duration = duration
+        self.tween = tween
+        self.clock = game_clock
+        self.start = game_clock.t
+        self.shown = 0
+        self.others = [[thing, thing.pos, thing.pos] for thing in others]
+
+    def pivot(self):
+        if isinstance(self.around, Actor):
+            return self.around.pos
+        return self.around
+
+
 _CHANGE_MAP_ERROR = (
     "A tile map's layers can't be added, removed or replaced. Change the tiles "
     "in a layer instead, e.g. level['walls'].remove_tile(col, row)."
@@ -545,6 +612,8 @@ class TileMap(Mapping):
         self._x = 0
         self._y = 0
         self._angle = 0
+        # A turn that rotate() is showing gradually, or None (see _Turn).
+        self._turning = None
 
     def __repr__(self):
         return "<TileMap {!r} with layers {}>".format(self._name, list(self._layers))
@@ -626,8 +695,18 @@ class TileMap(Mapping):
     @property
     def angle(self):
         """How far the map has been turned with rotate(), counterclockwise in
-        degrees: 0, 90, 180 or 270."""
+        degrees: 0, 90, 180 or 270. While a turn is being shown, this is the
+        angle from before it, until it finishes."""
+        self._update_turn()
         return self._angle
+
+    @property
+    def rotating(self):
+        """True while rotate() is showing a turn, given a duration. The map
+        stays as it was until the turn finishes, so games usually skip moving
+        things while this is True."""
+        self._update_turn()
+        return self._turning is not None
 
     @angle.setter
     def angle(self, angle):
@@ -657,6 +736,12 @@ class TileMap(Mapping):
         self._y += dy
         for layer in self._layers.values():
             layer._shift(dx, dy)
+        turn = self._turning
+        if turn is not None and not isinstance(turn.around, Actor):
+            # The point being turned around is a point in the world, so it
+            # scrolls with the map. (An Actor moves itself.)
+            x, y = turn.around
+            turn.around = x + dx, y + dy
 
     def pos_to_map(self, x, y=None):
         """Return the col and row of the square at a position in pixels."""
@@ -725,7 +810,7 @@ class TileMap(Mapping):
         shift = max(shift, screen_size - (map_pos + map_size))  # nor its right/bottom edge
         return shift
 
-    def rotate(self, angle, around=None, others=()):
+    def rotate(self, angle, around=None, others=(), duration=0.0, tween="accel_decel"):
         """Turn the whole map by angle degrees, counterclockwise like
         Actor.angle. angle must be a quarter turn: 90, 180, 270, or -90 to
         turn clockwise.
@@ -737,6 +822,12 @@ class TileMap(Mapping):
         Every Actor in the list others is carried round with the map, so it
         stays in the same place in the world, but it isn't turned itself: it
         stays upright, so gravity pulls it towards the map's new down.
+
+        duration is how many seconds to spend showing the turn, so that it
+        isn't sudden. While it's shown, level.rotating is True and the map
+        stays as it was, with collisions and level.angle as before, until the
+        turn finishes. tween is how the turn speeds up and slows down, like
+        in animate().
         """
         if isinstance(angle, bool) or not isinstance(angle, numbers.Real):
             raise TypeError(f"angle should be a number of degrees, like 90 or -90, not {angle!r}.")
@@ -744,31 +835,110 @@ class TileMap(Mapping):
             raise ValueError(
                 f"A map can only turn in quarter turns, like 90, 180 or -90, not {angle!r}. "
                 "Its tiles collide as rectangles with straight sides, which only works "
-                "when they're turned in quarter turns."
+                "when they're turned in quarter turns. To make the turn less sudden, "
+                "give it a duration in seconds, like level.rotate(90, around=player, duration=0.5)."
             )
-        angle = int(angle) % 360
-        center_x, center_y = self._pivot(around)
+        if isinstance(duration, bool) or not isinstance(duration, numbers.Real):
+            raise TypeError(f"duration should be a number of seconds, like 0.5, not {duration!r}.")
+        if duration < 0:
+            raise ValueError(f"duration should be 0 or more seconds, like 0.5, not {duration!r}.")
+        tween_function = _check_tween(tween)
+        self._pivot(around)  # check around before changing anything
         if isinstance(others, Actor):
             others = [others]
+        # A layer of this map given by mistake is already turned with the map.
+        others = [
+            thing
+            for thing in others
+            if not (isinstance(thing, Tile) and thing._layer is not None and thing._layer._map is self)
+        ]
+
+        # Finish showing an earlier turn first, so this one starts where it ends.
+        self._update_turn()
+        if self._turning is not None:
+            self._finish_turn()
+
+        angle = int(angle)
+        if duration and angle:
+            if not isinstance(around, Actor):
+                around = self._pivot(around)
+            self._turning = _Turn(angle, around, others, duration, tween_function, clock.clock)
+            self._turning.clock.each_tick(self._tick_turn)
+        else:
+            self._turn_now(angle, self._pivot(around), others)
+
+    def _turn_now(self, angle, center, others):
+        """Turn the map, and the Actors in others, by angle degrees around
+        center straight away."""
+        angle %= 360
+        if not angle:
+            return
+        center_x, center_y = center
 
         def turn_point(x, y):
             tx, ty = _turn(x - center_x, y - center_y, angle)
             return center_x + tx, center_y + ty
 
-        if angle:
-            self._angle = (self._angle + angle) % 360
-            self._x, self._y = turn_point(self._x, self._y)
-            for layer in self._layers.values():
-                for tile in layer._tiles.values():
-                    # Turn where the tile is, rather than putting it back in
-                    # its square, so tiles the game has moved stay moved.
-                    tile._set_map_angle(self._angle)
-                    tile.center = turn_point(*tile.center)
-            for thing in others:
-                # A layer of this map given by mistake has already been turned.
-                if isinstance(thing, Tile) and thing._layer is not None and thing._layer._map is self:
-                    continue
-                thing.pos = turn_point(*thing.pos)
+        self._angle = (self._angle + angle) % 360
+        self._x, self._y = turn_point(self._x, self._y)
+        for layer in self._layers.values():
+            for tile in layer._tiles.values():
+                # Turn where the tile is, rather than putting it back in
+                # its square, so tiles the game has moved stay moved.
+                tile._set_map_angle(self._angle)
+                tile.center = turn_point(*tile.center)
+        for thing in others:
+            thing.pos = turn_point(*thing.pos)
+
+    # Showing a turn gradually. Only the picture turns smoothly: the map
+    # itself only ever turns in quarter turns, all at once when the turn
+    # finishes, so collisions always work on rectangles with straight sides.
+    # Progress comes from the game clock's time, so it pauses with the game,
+    # and anything that asks (draw(), rotating, angle) brings it up to date,
+    # even if the clock's handlers have been cleared, e.g. by game.restart().
+
+    def _tick_turn(self, dt):
+        self._update_turn()
+
+    def _update_turn(self):
+        """Bring the turn being shown up to the clock's time, finishing it
+        when its duration is up."""
+        turn = self._turning
+        if turn is None:
+            return
+        elapsed = turn.clock.t - turn.start
+        if elapsed >= turn.duration:
+            self._finish_turn()
+            return
+        turn.shown = turn.angle * turn.tween(elapsed / turn.duration)
+        px, py = turn.pivot()
+        for entry in turn.others:
+            thing, (wx, wy), last = entry
+            x, y = thing.pos
+            # Whatever moved it since it was last put there, like the game
+            # or follow(), moves where it is on the map too.
+            if (x, y) != last:
+                wx += x - last[0]
+                wy += y - last[1]
+            tx, ty = rotate_vector(wx - px, wy - py, turn.shown)
+            thing.pos = px + tx, py + ty
+            entry[1] = (wx, wy)
+            entry[2] = thing.pos
+
+    def _finish_turn(self):
+        """Stop showing the turn and turn the map for real."""
+        turn = self._turning
+        self._turning = None
+        turn.clock.unschedule(self._tick_turn)
+        others = []
+        for thing, (wx, wy), last in turn.others:
+            x, y = thing.pos
+            if (x, y) != last:
+                wx += x - last[0]
+                wy += y - last[1]
+            thing.pos = wx, wy
+            others.append(thing)
+        self._turn_now(turn.angle, turn.pivot(), others)
 
     def _pivot(self, around):
         """The point that rotate() turns the map around."""
@@ -797,8 +967,41 @@ class TileMap(Mapping):
 
     def draw(self):
         """Draw every visible layer, in order."""
+        self._update_turn()
+        turn = self._turning
+        if turn is not None and turn.shown % 360:
+            from . import game
+
+            if game.screen is not None:
+                self._draw_turning(game.screen, turn)
+                return
         for layer in self._layers.values():
             layer.draw()
+
+    def _draw_turning(self, screen, turn):
+        """Draw the map turned part of the way through a turn. The part of
+        the map that turns onto the screen is drawn onto a picture of its
+        own, and the picture is turned, so the tiles turn as one picture with
+        no gaps between them."""
+        px, py = turn.pivot()
+        width, height = screen.get_size()
+        # The screen's corners turned back: the part of the map they show.
+        corners = [
+            rotate_vector(x - px, y - py, -turn.shown) for x, y in ((0, 0), (width, 0), (0, height), (width, height))
+        ]
+        left = math.floor(px + min(x for x, _ in corners)) - 1
+        top = math.floor(py + min(y for _, y in corners)) - 1
+        right = math.ceil(px + max(x for x, _ in corners)) + 1
+        bottom = math.ceil(py + max(y for _, y in corners)) + 1
+        picture = pygame.Surface((right - left, bottom - top), pygame.SRCALPHA)
+        for layer in self._layers.values():
+            layer._draw_shifted(picture, -left, -top)
+
+        turned = pygame.transform.rotate(picture, turn.shown)
+        # pygame turns the picture around its middle, so put the middle where
+        # turning it around the pivot takes it.
+        mx, my = rotate_vector(left + picture.get_width() / 2 - px, top + picture.get_height() / 2 - py, turn.shown)
+        screen.blit(turned, (round(px + mx - turned.get_width() / 2), round(py + my - turned.get_height() / 2)))
 
     def create_tile(self, tile_col, tile_row, tileset=None):
         """Return a new tile showing the image at tile_col, tile_row of the

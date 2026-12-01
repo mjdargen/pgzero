@@ -1382,6 +1382,29 @@ The player doesn't turn, so in a narrow space a player that's taller than it
 is wide can end up overlapping a wall after a turn. Check with
 ``player.collidelist(walls)`` after turning, and turn back if it does.
 
+A sudden quarter turn can be hard to follow. Give ``rotate()`` a
+``duration`` in seconds to show the map turning smoothly instead::
+
+    level.rotate(90, around=player, others=enemies, duration=0.5)
+
+Only the picture turns smoothly. The map stays as it was until the turn
+finishes, and then turns the whole quarter turn at once, so collisions keep
+working on straight-sided rectangles the whole time. While the turn is being
+shown, ``level.rotating`` is ``True``. Most games pause their movement until
+it's done, so that the player doesn't keep falling the old way while the
+screen turns::
+
+    def update():
+        if level.rotating:
+            return
+        # ...move the player, check collisions...
+
+The turn speeds up and then slows down. To change that, pass ``tween``, the
+same as for :func:`animate`, e.g. ``tween='linear'`` or
+``tween='bounce_end'``. Calling ``rotate()`` again before a turn finishes
+finishes the first turn at once and then starts the new one. Like
+``animate()``, the turn waits while the game is paused.
+
 
 Properties
 ''''''''''
@@ -1427,7 +1450,13 @@ marking where the walls are.
 
         How far the map has been turned with ``rotate()``, counterclockwise
         in degrees: ``0``, ``90``, ``180`` or ``270``. It can be read but not
-        assigned.
+        assigned. While a turn with a ``duration`` is being shown, it's the
+        angle from before the turn.
+
+    .. attribute:: rotating
+
+        ``True`` while ``rotate()`` is showing a turn that was given a
+        ``duration``, and ``False`` the rest of the time.
 
     .. attribute:: cols
                    rows
@@ -1461,7 +1490,7 @@ marking where the walls are.
         world. Call it in ``update()`` after moving the actor. Returns how far
         everything moved, as ``x, y``.
 
-    .. method:: rotate(angle, around=None, others=[])
+    .. method:: rotate(angle, around=None, others=[], duration=0, tween='accel_decel')
 
         Turn the whole map by ``angle`` degrees, counterclockwise like
         ``Actor.angle``. ``angle`` must be a quarter turn, such as ``90``,
@@ -1469,6 +1498,11 @@ marking where the walls are.
         or an ``(x, y)`` position; leave it out to turn around the middle of
         the screen. Every Actor in the list ``others`` is carried round with
         the map but isn't turned itself.
+
+        With a ``duration`` in seconds, the turn is shown smoothly over that
+        time, speeding up and slowing down as ``tween`` says (see
+        :func:`animate`). The map itself turns when the turn finishes; until
+        then, ``rotating`` is ``True``.
 
     .. method:: create_tile(tile_col, tile_row, tileset=None)
 
