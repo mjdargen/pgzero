@@ -1214,8 +1214,9 @@ A few settings in Tiled matter:
   defaults when you make a new map. To change an infinite map, open
   **Map > Map Properties** and untick **Infinite**.
 * Tile layers must be saved in CSV format, which is Tiled's default.
-* Each tile layer needs a different name. Tile layers inside groups are loaded
-  too; object layers and image layers are ignored.
+* Each tile layer needs a different name, and so does each group. Tile layers
+  inside groups are loaded too (see :ref:`tile-map-groups`); object layers and
+  image layers are ignored.
 
 Big maps are fine: tiles that are off the screen are skipped when drawn, and
 every tile of the same kind shares one image.
@@ -1428,6 +1429,37 @@ can still be checked for collisions. That makes a hidden layer handy for
 marking where the walls are.
 
 
+.. _tile-map-groups:
+
+Groups of layers
+''''''''''''''''
+
+A big map often has many layers that stack on top of each other: water,
+buildings, windows, doors. In Tiled you can put layers in a group (**Layer >
+Group Layers**), like a folder in the **Layers** list. Get a group from
+``level.groups`` by its name. It works like one list of the tiles in all its
+layers, so you can check them all for collisions at once::
+
+    level = load_tile_map('town')
+    walls = level.groups['collidable']     # the tiles in every layer of the group
+
+    def update():
+        old_pos = player.pos
+        # ...move the player...
+        if player.collidelist(walls) != -1:
+            player.pos = old_pos
+
+``level.draw()`` still draws each layer in its own place, the same as Tiled,
+so a group doesn't change what the map looks like. Each layer in a group can
+still be used on its own too, like ``level['windows']``. A group can have the
+same name as a layer, because the groups are in ``level.groups`` and the
+layers are in ``level``.
+
+A group that is hidden in Tiled hides every layer in it, and so does setting
+``group.visible = False``. Setting it back to ``True`` shows its layers again,
+except the ones that are hidden themselves.
+
+
 .. class:: TileMap
 
     The map returned by :func:`load_tile_map`. Get a :class:`TileLayer` by
@@ -1438,7 +1470,14 @@ marking where the walls are.
 
     .. attribute:: layers
 
-        A list of the layers, in the order they are drawn.
+        A list of the layers, in the order they are drawn. Layers inside
+        groups are in this list too, in their place.
+
+    .. attribute:: groups
+
+        The groups of layers made in Tiled, read like a dictionary of
+        :class:`TileGroup`: ``level.groups['walls']``. Groups inside groups
+        are here too.
 
     .. attribute:: x
                    y
@@ -1527,6 +1566,7 @@ marking where the walls are.
     .. attribute:: visible
 
         Whether ``draw()`` draws the layer. This starts as it was in Tiled.
+        A layer in a hidden group isn't drawn either, whatever this says.
 
     .. method:: pop(index=-1)
 
@@ -1558,6 +1598,47 @@ marking where the walls are.
     .. method:: draw()
 
         Draw the layer's tiles, if it is visible.
+
+
+.. class:: TileGroup
+
+    A group of layers made in Tiled, from :attr:`TileMap.groups`. It works
+    like one list of the tiles in all its layers, including the layers in
+    groups inside it, so you can use ``player.collidelist(walls)``,
+    ``walls[i]``, ``walls.pop(i)``, ``walls.remove(tile)``,
+    ``for tile in walls``, ``len(walls)`` and ``walls + ground``. Removing a
+    tile takes it out of its own layer.
+
+    .. attribute:: name
+
+        The group's name in Tiled.
+
+    .. attribute:: layers
+
+        A list of the layers in the group, including those in groups inside
+        it, in the order they are drawn.
+
+    .. attribute:: visible
+
+        Whether the group's layers are drawn. This starts as it was in Tiled.
+        Each layer's own ``visible`` still counts too.
+
+    .. method:: clear()
+
+        Remove every tile from every layer in the group.
+
+    .. method:: get_tile(col, row)
+
+        Return the top tile in a square, from any layer in the group: the one
+        drawn last. ``None`` if the square is empty in every layer.
+
+    .. method:: draw()
+
+        Draw the group's layers in order, if the group is visible.
+
+    A group has no ``set_tile()`` or ``remove_tile()``, because each of its
+    layers can have its own tile in a square. Use the layer instead, like
+    ``level['walls'].set_tile(col, row, tile)``.
 
 
 .. class:: Tile

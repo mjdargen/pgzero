@@ -4,6 +4,18 @@ Changelog
 Pygame Zero Plus
 ----------------
 
+1.0.4
+~~~~~
+
+* Groups of layers made in Tiled are in ``level.groups``. Each group works
+  like one list of the tiles in all its layers, e.g.
+  ``player.collidelist(level.groups['collidable'])``, while ``level.draw()``
+  still draws every layer in its own place, like Tiled. See
+  :ref:`tile-map-groups`.
+* A layer inside a hidden group keeps its own ``visible`` setting, like in
+  Tiled, and the group's ``visible`` hides it. Before, the layer's
+  ``visible`` was ``False`` when its group was hidden.
+
 1.0.3
 ~~~~~
 

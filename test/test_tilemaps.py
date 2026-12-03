@@ -32,6 +32,7 @@ from pgzero.tilemaps import (
     GID_MASK,
     Tile,
     TileMap,
+    TileGroup,
     TileLayer,
     _count_tiles_that_fit,
     _load_tilesets,
@@ -536,6 +537,21 @@ class MapSettingsTest(TilemapTestBase):
         body = self.layer("ground") + '<group name="g">' + self.layer("ground") + "</group>"
         with self.assertRaisesRegex(ValueError, "more than one layer named 'ground'"):
             self.load('orientation="orthogonal"', body)
+
+    def test_duplicate_group_names(self):
+        body = (
+            '<group name="g">' + self.layer("a") + "</group>"
+            + '<group name="g">' + self.layer("b") + "</group>"
+        )
+        with self.assertRaisesRegex(ValueError, "more than one group named 'g'"):
+            self.load('orientation="orthogonal"', body)
+
+    def test_group_and_layer_can_share_a_name(self):
+        body = '<group name="market">' + self.layer("market") + "</group>"
+        level = self.load('orientation="orthogonal"', body)
+        self.assertIsInstance(level["market"], TileLayer)
+        self.assertIsInstance(level.groups["market"], TileGroup)
+        self.assertEqual(level.groups["market"].layers, [level["market"]])
 
 
 class SharedTileImageTest(TilemapTestBase):
@@ -1649,11 +1665,184 @@ class PropertiesTest(TilemapTestBase):
     def test_visibility(self):
         self.assertTrue(self.walls.visible)
         self.assertFalse(self.level["hidden"].visible)
-        self.assertFalse(self.level["in_hidden_group"].visible)
+        # Like in Tiled, the layer keeps its own setting, and its group hides it.
+        self.assertTrue(self.level["in_hidden_group"].visible)
+        self.assertFalse(self.level.groups["group"].visible)
+        with mock.patch("pgzero.game.screen", None), mock.patch.object(Tile, "draw") as draw:
+            self.level["in_hidden_group"].draw()
+        draw.assert_not_called()
 
     def test_hidden_layers_still_collide(self):
         player = Actor(pygame.Surface((4, 4)), topleft=(0, 0))
         self.assertEqual(player.collidelist(self.level["hidden"]), 0)
+
+
+def group_layer(name, csv, visible=True):
+    hidden = "" if visible else ' visible="0"'
+    return f'<layer name="{name}" width="2" height="1"{hidden}><data encoding="csv">{csv}</data></layer>'
+
+
+GROUPS_XML = (
+    '<map orientation="orthogonal" width="2" height="1" tilewidth="8" tileheight="8">'
+    + TILESET_XML
+    + group_layer("sky", "1,0")
+    + '<group name="walls">'
+    + group_layer("stone", "1,0")
+    + group_layer("marks", "0,2", visible=False)
+    + '<group name="inner">' + group_layer("inner", "3,4") + "</group>"
+    + "</group>"
+    + '<group name="empty"></group>'
+    + '<group name="off" visible="0">' + group_layer("ghost", "5,0") + "</group>"
+    + group_layer("top", "6,6")
+    + "</map>"
+)
+
+
+class TileGroupTest(TilemapTestBase):
+    """Groups of layers made in Tiled work like one list of their tiles."""
+
+    def setUp(self):
+        root = ET.fromstring(GROUPS_XML)
+        with mock.patch("pgzero.tilemaps._load_xml_from_maps", return_value=root):
+            self.level = load_tile_map("test")
+        self.walls = self.level.groups["walls"]
+
+    def drawn(self, thing):
+        with mock.patch("pgzero.game.screen", None), mock.patch.object(Tile, "draw", autospec=True) as draw:
+            thing.draw()
+        return [call[0][0] for call in draw.call_args_list]
+
+    def test_groups_in_tiled_order(self):
+        self.assertEqual(list(self.level.groups), ["walls", "inner", "empty", "off"])
+        self.assertEqual(len(self.level.groups), 4)
+
+    def test_layers_are_still_drawn_in_tiled_order(self):
+        self.assertEqual(list(self.level), ["sky", "stone", "marks", "inner", "ghost", "top"])
+
+    def test_group_has_the_layers_inside_it(self):
+        level = self.level
+        self.assertEqual(self.walls.layers, [level["stone"], level["marks"], level["inner"]])
+        self.assertEqual(level.groups["inner"].layers, [level["inner"]])
+        self.assertEqual(level.groups["empty"].layers, [])
+        self.assertEqual(self.walls.name, "walls")
+        self.assertIn("'stone'", repr(self.walls))
+
+    def test_works_like_one_list_of_tiles(self):
+        self.assertEqual([t.tile_gid for t in self.walls], [1, 2, 3, 4])
+        self.assertEqual(len(self.walls), 4)
+        self.assertEqual(self.walls[-1].tile_gid, 4)
+        self.assertEqual([t.tile_gid for t in reversed(self.walls)], [4, 3, 2, 1])
+        self.assertEqual(self.walls.index(self.walls[2]), 2)
+        self.assertEqual(len(self.walls + self.level["sky"]), 5)
+        self.assertEqual(len(self.level["sky"] + self.walls), 5)
+
+    def test_contains(self):
+        self.assertIn(self.level["inner"][0], self.walls)
+        self.assertNotIn(self.level["sky"][0], self.walls)
+        self.assertNotIn("stone", self.walls)
+        self.assertEqual(self.walls.count(self.level["stone"][0]), 1)
+
+    def test_collidelist_and_pop(self):
+        player = Actor(pygame.Surface((4, 4)), topleft=(10, 2))  # in square (1, 0)
+        index = player.collidelist(self.walls)
+        self.assertEqual(index, 1)  # the hidden marks layer still collides
+        tile = self.walls.pop(index)
+        self.assertEqual(tile.tile_gid, 2)
+        self.assertEqual(len(self.level["marks"]), 0)
+        self.assertNotIn(tile, self.walls)
+
+    def test_pop_from_empty_group(self):
+        with self.assertRaisesRegex(IndexError, "empty group 'empty'"):
+            self.level.groups["empty"].pop()
+
+    def test_remove(self):
+        tile = self.level["inner"].get_tile(0, 0)
+        self.walls.remove(tile)
+        self.assertIsNone(self.level["inner"].get_tile(0, 0))
+        with self.assertRaises(ValueError):
+            self.walls.remove(self.level["sky"][0])
+
+    def test_remove_tiles_while_looping(self):
+        for tile in self.walls:
+            self.walls.remove(tile)
+        self.assertEqual(len(self.walls), 0)
+
+    def test_clear(self):
+        self.walls.clear()
+        self.assertEqual(len(self.walls), 0)
+        self.assertEqual(len(self.level["sky"]), 1)
+
+    def test_get_tile_is_the_top_tile(self):
+        self.assertIs(self.walls.get_tile(0, 0), self.level["inner"].get_tile(0, 0))
+        self.level["inner"].remove_tile(0, 0)
+        self.assertIs(self.walls.get_tile(0, 0), self.level["stone"].get_tile(0, 0))
+        self.assertIsNone(self.level.groups["empty"].get_tile(0, 0))
+
+    def test_set_and_remove_tile_say_which_layer(self):
+        tile = self.level.create_tile(0, 0)
+        with self.assertRaisesRegex(TypeError, r"level\['stone'\].set_tile"):
+            self.walls.set_tile(0, 0, tile)
+        with self.assertRaisesRegex(TypeError, r"group.remove\(group.get_tile"):
+            self.walls.remove_tile(0, 0)
+
+    def test_hidden_group_hides_its_layers(self):
+        ghost = self.level["ghost"]
+        self.assertTrue(ghost.visible)  # its own setting, as in Tiled
+        self.assertFalse(self.level.groups["off"].visible)
+        self.assertEqual(self.drawn(self.level), list(self.level["sky"]) + list(self.level["stone"])
+                         + list(self.level["inner"]) + list(self.level["top"]))
+        self.level.groups["off"].visible = True
+        self.assertEqual(self.drawn(ghost), list(ghost))
+
+    def test_hiding_a_group_hides_the_groups_inside_it(self):
+        self.walls.visible = False
+        self.assertEqual(self.drawn(self.level["inner"]), [])
+        self.assertEqual(self.drawn(self.walls), [])
+        self.walls.visible = True
+        self.assertEqual(self.drawn(self.level["inner"]), list(self.level["inner"]))
+
+    def test_showing_a_group_keeps_its_hidden_layers_hidden(self):
+        self.walls.visible = True
+        self.assertEqual(self.drawn(self.walls), list(self.level["stone"]) + list(self.level["inner"]))
+
+    def test_hidden_group_is_not_drawn_while_turning(self):
+        self.walls.visible = False
+        picture = pygame.Surface((16, 8), pygame.SRCALPHA)
+        for name in ("stone", "inner"):
+            self.level[name]._draw_shifted(picture, 0, 0)
+        self.assertEqual(picture.get_bounding_rect().size, (0, 0))
+        self.walls.visible = True
+        self.level["stone"]._draw_shifted(picture, 0, 0)
+        self.assertNotEqual(picture.get_bounding_rect().size, (0, 0))
+
+    def test_group_name_given_as_a_layer(self):
+        with self.assertRaisesRegex(KeyError, r"level.groups\['walls'\]"):
+            self.level["walls"]
+
+    def test_layer_name_given_as_a_group(self):
+        with self.assertRaisesRegex(KeyError, r"'sky' is a layer, so use level\['sky'\]"):
+            self.level.groups["sky"]
+
+    def test_missing_group(self):
+        with self.assertRaisesRegex(KeyError, "no group named 'nope'. Its groups are: 'walls'"):
+            self.level.groups["nope"]
+        self.assertIsNone(self.level.groups.get("nope"))
+
+    def test_map_without_groups(self):
+        level = load_tile_map("level")
+        self.assertEqual(dict(level.groups), {})
+        with self.assertRaisesRegex(KeyError, "has no groups"):
+            level.groups["walls"]
+
+    def test_groups_cannot_be_changed(self):
+        with self.assertRaises(TypeError):
+            self.level.groups["walls"] = self.walls
+
+    def test_scrolling_moves_group_tiles(self):
+        tile = self.walls[0]
+        x = tile.x
+        self.level.x = 5
+        self.assertEqual(tile.x, x + 5)
 
 
 if __name__ == "__main__":

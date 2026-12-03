@@ -376,9 +376,10 @@ class TileLayer(Sequence):
     ``remove_tile(col, row)`` use.
     """
 
-    def __init__(self, tile_map, name, visible=True):
+    def __init__(self, tile_map, name, visible=True, groups=()):
         self._map = tile_map
         self._tiles = {}  # (map_col, map_row): Tile, in drawing order
+        self._groups = tuple(groups)  # the TileGroups it is in, outermost first
         self.name = name
         self.visible = visible
 
@@ -460,9 +461,13 @@ class TileLayer(Sequence):
             self._take(tile)
         return tile
 
+    def _shown(self):
+        """Whether the layer is drawn: it, and every group it is in, are visible."""
+        return self.visible and all(group.visible for group in self._groups)
+
     def draw(self):
-        """Draw the layer's tiles, unless the layer is hidden."""
-        if not self.visible:
+        """Draw the layer's tiles, unless the layer, or a group it is in, is hidden."""
+        if not self._shown():
             return
         from . import game
 
@@ -493,7 +498,7 @@ class TileLayer(Sequence):
         dy pixels further right and down. level.draw() uses this while the
         map is turning, to draw parts of the map that are off the screen
         now but come onto it as it turns."""
-        if not self.visible:
+        if not self._shown():
             return
         width, height = target.get_size()
         blit = target.blit
@@ -541,6 +546,153 @@ class TileLayer(Sequence):
             r = tile._rect
             r.x += dx
             r.y += dy
+
+
+class TileGroup(Sequence):
+    """A group of layers made in Tiled, like a folder in Tiled's Layers list.
+
+    A group works like one list of the tiles in all its layers, including the
+    layers in groups inside it, so ``player.collidelist(walls)``,
+    ``walls.pop(i)`` and ``for wall in walls`` work just as they do for one
+    layer. Each layer is still drawn in its own place in the map, the way
+    Tiled draws it.
+    """
+
+    def __init__(self, tile_map, name, visible=True):
+        self._map = tile_map
+        self._layers = []  # every TileLayer inside it, in drawing order
+        self.name = name
+        self.visible = visible
+
+    def __repr__(self):
+        return "<TileGroup {!r} with layers {}>".format(self.name, [layer.name for layer in self._layers])
+
+    @property
+    def layers(self):
+        """The layers in the group, including those in groups inside it, in
+        the order they are drawn."""
+        return list(self._layers)
+
+    # Working like one list of the tiles in all its layers
+
+    def _all_tiles(self):
+        return [tile for layer in self._layers for tile in layer._tiles.values()]
+
+    def __len__(self):
+        return sum(len(layer._tiles) for layer in self._layers)
+
+    def __getitem__(self, index):
+        return self._all_tiles()[index]
+
+    def __iter__(self):
+        # A copy, so tiles can be removed in the middle of a loop.
+        return iter(self._all_tiles())
+
+    def __contains__(self, tile):
+        return isinstance(tile, Tile) and any(tile._layer is layer for layer in self._layers)
+
+    def __reversed__(self):
+        return reversed(self._all_tiles())
+
+    def index(self, tile, *args):
+        return self._all_tiles().index(tile, *args)
+
+    def count(self, tile):
+        return 1 if tile in self else 0
+
+    def __add__(self, other):
+        return list(self) + list(other)
+
+    def __radd__(self, other):
+        return list(other) + list(self)
+
+    def pop(self, index=-1):
+        """Remove the tile at index from its layer and return it, like list.pop()."""
+        tiles = self._all_tiles()
+        if not tiles:
+            raise IndexError("pop from empty group {!r}".format(self.name))
+        tile = tiles[index]
+        tile._layer._take(tile)
+        return tile
+
+    def remove(self, tile):
+        """Remove tile from its layer, like list.remove()."""
+        if tile not in self:
+            raise ValueError("{!r} is not in group {!r}".format(tile, self.name))
+        tile._layer._take(tile)
+
+    def clear(self):
+        """Remove every tile from every layer in the group."""
+        for layer in self._layers:
+            layer.clear()
+
+    # Squares of the map
+
+    def get_tile(self, col, row):
+        """Return the top tile in the square at col, row (the one drawn last,
+        from any layer in the group), or None if the square is empty."""
+        col, row = _check_col_row(col, row)
+        for layer in reversed(self._layers):
+            tile = layer._tiles.get((col, row))
+            if tile is not None:
+                return tile
+        return None
+
+    def _which_layer(self, example):
+        names = [layer.name for layer in self._layers]
+        return (
+            "Each layer in a group can have its own tile in a square, so say which "
+            "layer, like {}. The layers in group {!r} are: {}".format(
+                example.format(repr(names[0] if names else "walls")), self.name, ", ".join(map(repr, names))
+            )
+        )
+
+    def set_tile(self, col, row, tile):
+        raise TypeError(self._which_layer("level[{}].set_tile(col, row, tile)"))
+
+    def remove_tile(self, col, row):
+        raise TypeError(
+            self._which_layer("level[{}].remove_tile(col, row)")
+            + ". To remove the top tile in a square, use "
+            "group.remove(group.get_tile(col, row))."
+        )
+
+    def draw(self):
+        """Draw the group's layers in order, unless the group is hidden."""
+        for layer in self._layers:
+            layer.draw()
+
+
+class _Groups(Mapping):
+    """level.groups: the map's groups by name, read like a dictionary."""
+
+    def __init__(self, tile_map):
+        self._map = tile_map
+
+    def __repr__(self):
+        return "<groups of {!r}: {}>".format(self._map._name, list(self._map._groups))
+
+    def __getitem__(self, name):
+        groups = self._map._groups
+        try:
+            return groups[name]
+        except KeyError:
+            pass
+        if groups:
+            message = "{!r} has no group named {!r}. Its groups are: {}".format(
+                self._map._name, name, ", ".join(map(repr, groups))
+            )
+        else:
+            message = "{!r} has no groups of layers.".format(self._map._name)
+        if name in self._map._layers:
+            message += " {!r} is a layer, so use level[{!r}].".format(name, name)
+        raise KeyError(message)
+
+    def __iter__(self):
+        return iter(self._map._groups)
+
+    def __len__(self):
+        return len(self._map._groups)
 
 
 def _check_tween(tween):
@@ -592,7 +744,8 @@ _CHANGE_MAP_ERROR = (
 
 class TileMap(Mapping):
     """A map loaded from Tiled. Get a layer by its name, like a dictionary:
-    level['walls']. The layers are in the order Tiled draws them.
+    level['walls']. The layers are in the order Tiled draws them. Get a group
+    of layers made in Tiled from level.groups, like level.groups['walls'].
 
     The map can be read like a dictionary, but not changed like one.
     """
@@ -600,6 +753,7 @@ class TileMap(Mapping):
     def __init__(self, name, map_tile_width, map_tile_height, scale=1.0, cols=0, rows=0, tilesets=None):
         self._name = name
         self._layers = {}  # name: TileLayer, in drawing order
+        self._groups = {}  # name: TileGroup, in the order they are in Tiled
         self._tilesets = tilesets if tilesets is not None else {}
         self._scale = scale
         self._cols = cols
@@ -624,11 +778,12 @@ class TileMap(Mapping):
         try:
             return self._layers[name]
         except KeyError:
-            raise KeyError(
-                "{!r} has no layer named {!r}. Its layers are: {}".format(
-                    self._name, name, ", ".join(map(repr, self._layers))
-                )
-            ) from None
+            message = "{!r} has no layer named {!r}. Its layers are: {}".format(
+                self._name, name, ", ".join(map(repr, self._layers))
+            )
+            if name in self._groups:
+                message = "{!r} is a group of layers, so use level.groups[{!r}].".format(name, name)
+            raise KeyError(message) from None
 
     def __iter__(self):
         return iter(self._layers)
@@ -651,6 +806,13 @@ class TileMap(Mapping):
     def layers(self):
         """The layers, in the order they are drawn."""
         return list(self._layers.values())
+
+    @property
+    def groups(self):
+        """The groups of layers made in Tiled, by name, like a dictionary:
+        level.groups['walls'] works like one list of the tiles in every layer
+        in the walls group."""
+        return _Groups(self)
 
     @property
     def cols(self):
@@ -1215,22 +1377,25 @@ def _load_tilesets(root, tmx_name):
     return tilesets
 
 
-def _tile_layers(element, visible=True):
-    """Yield (layer, visible) for the tile layers in element, including those
-    inside groups. A layer in a hidden group is hidden too."""
+def _layers_and_groups(element, parents=()):
+    """Yield (element, parents) for the tile layers and groups in element, in
+    the order Tiled draws them, including those inside groups. parents is
+    the <group> elements it is inside, outermost first."""
     for child in element:
-        child_visible = visible and child.attrib.get("visible", "1") != "0"
         if child.tag == "layer":
-            yield child, child_visible
+            yield child, parents
         elif child.tag == "group":
-            yield from _tile_layers(child, child_visible)
+            yield child, parents
+            yield from _layers_and_groups(child, parents + (child,))
 
 
 def load_tile_map(tmx_name, scale=1.0):
     """
     Load a Tiled TMX map into a TileMap: a dict of
         {layer_name: TileLayer}
-    where each layer works like a list of tile Actors.
+    where each layer works like a list of tile Actors. Groups of layers made
+    in Tiled are in level.groups, and each works like one list of the tiles in
+    all its layers.
 
     scale can be a whole number or not, like 2 or 1.5. Tiles are rounded to
     whole pixels so that they meet without gaps.
@@ -1264,8 +1429,21 @@ def load_tile_map(tmx_name, scale=1.0):
         tilesets=tilesets,
     )
 
-    for layer, visible in _tile_layers(root):
-        name = layer.attrib["name"]
+    made_groups = {}  # <group> element: its TileGroup
+    for layer, parents in _layers_and_groups(root):
+        name = layer.attrib.get("name", "")
+        visible = layer.attrib.get("visible", "1") != "0"
+        groups = [made_groups[parent] for parent in parents]
+
+        if layer.tag == "group":
+            if name in tile_map._groups:
+                raise ValueError(
+                    f"{tmx_name!r} has more than one group named {name!r}. "
+                    "Give each group a different name in Tiled."
+                )
+            made_groups[layer] = tile_map._groups[name] = TileGroup(tile_map, name, visible=visible)
+            continue
+
         if name in tile_map._layers:
             raise ValueError(
                 f"{tmx_name!r} has more than one layer named {name!r}. "
@@ -1274,8 +1452,10 @@ def load_tile_map(tmx_name, scale=1.0):
         width = int(layer.attrib["width"])
         height = int(layer.attrib["height"])
 
-        map_layer = TileLayer(tile_map, name, visible=visible)
+        map_layer = TileLayer(tile_map, name, visible=visible, groups=groups)
         tile_map._layers[name] = map_layer
+        for group in groups:
+            group._layers.append(map_layer)
 
         data = layer.find("data")
         if data is None or data.text is None:

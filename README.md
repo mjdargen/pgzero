@@ -8,7 +8,7 @@ This fork adds features and quality-of-life improvements for introductory comput
 
 - **Enhanced Actors:** Scaling, flipping, opacity, and customizable collision rectangles.
 - **Sprite Animations:** `Sprite` animations from sprite sheets or lists of images, played by any `Actor`.
-- **Tilemaps:** Loading and rendering maps created with [Tiled Map Editor](https://www.mapeditor.org/), including tilesets and tile transformations.
+- **Tilemaps:** Loading and rendering maps created with [Tiled Map Editor](https://www.mapeditor.org/), including tilesets, tile transformations, and groups of layers.
 - **Game Management:** A `Game` object for tracking scores, levels, game states, and restarting games.
 
 ## Installation
