@@ -1407,6 +1407,45 @@ finishes the first turn at once and then starts the new one. Like
 ``animate()``, the turn waits while the game is paused.
 
 
+.. _tile-map-scale:
+
+Zooming the map
+'''''''''''''''
+
+``level.set_scale(3, around=player)`` makes the whole map bigger or smaller
+while the game runs, like zooming a camera in or out. The number is the new
+size compared to Tiled, the same as the ``scale`` given to
+:func:`load_tile_map`, so ``set_scale(1)`` puts it back to Tiled's size.
+``level.scale`` says what it is now.
+
+The player stays in the same spot on the map. Give ``set_scale()`` the other
+actors in the world as a list, like ``follow()``, and they move with the map
+too. Actors don't change size by themselves, so to make them grow with the
+map, change their ``scale`` too. ``set_scale()`` returns how many times
+bigger the map got, which makes that easy::
+
+    def zoom_out():
+        global speed
+        grow = level.set_scale(1, around=player, others=enemies)
+        for actor in [player] + enemies:
+            actor.scale *= grow
+        speed *= grow           # cross the map just as fast as before
+
+    def zoom_back_in():
+        level.set_scale(2, around=player, others=enemies)
+        # ...and change the actors' scale and speed back the same way
+
+After zooming, ``follow()``, ``pos_to_map()``, ``map_to_pos()``,
+``set_tile()`` and collisions all keep working with the new size. Tiles the
+game has moved off their squares, such as moving platforms, stay the same
+distance along, scaled with the map.
+
+Changing the scale goes through every tile on the map. With a couple of
+thousand tiles that takes about one frame (a sixtieth of a second), which is
+fine for a power-up that starts and ends, but don't change it in every frame
+to animate a zoom.
+
+
 Properties
 ''''''''''
 
@@ -1497,6 +1536,12 @@ except the ones that are hidden themselves.
         ``True`` while ``rotate()`` is showing a turn that was given a
         ``duration``, and ``False`` the rest of the time.
 
+    .. attribute:: scale
+
+        How big the map is drawn compared to Tiled: the ``scale`` it was
+        loaded with, or the one last given to ``set_scale()``. It can be read
+        but not assigned.
+
     .. attribute:: cols
                    rows
 
@@ -1542,6 +1587,17 @@ except the ones that are hidden themselves.
         time, speeding up and slowing down as ``tween`` says (see
         :func:`animate`). The map itself turns when the turn finishes; until
         then, ``rotating`` is ``True``.
+
+    .. method:: set_scale(scale, around=None, others=[])
+
+        Make the whole map bigger or smaller. ``scale`` is the new size
+        compared to Tiled, like the ``scale`` given to :func:`load_tile_map`.
+        ``around`` is what stays in place: an Actor, which stays in the same
+        spot on the map, or an ``(x, y)`` position; leave it out to keep the
+        middle of the screen in place. Every Actor in the list ``others``
+        moves with the map but doesn't change size. Returns how many times
+        bigger the map got, e.g. ``0.5`` when going from ``2`` to ``1``. See
+        :ref:`tile-map-scale`.
 
     .. method:: create_tile(tile_col, tile_row, tileset=None)
 

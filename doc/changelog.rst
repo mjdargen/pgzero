@@ -4,6 +4,15 @@ Changelog
 Pygame Zero Plus
 ----------------
 
+1.0.5
+~~~~~
+
+* Added ``level.set_scale(scale, around=player, others=enemies)``, which
+  makes a tile map bigger or smaller while the game runs, like zooming a
+  camera, e.g. for a power-up. The player stays in the same spot on the map,
+  and ``follow()``, ``pos_to_map()`` and collisions keep working at the new
+  size. ``level.scale`` says the map's scale. See :ref:`tile-map-scale`.
+
 1.0.4
 ~~~~~
 

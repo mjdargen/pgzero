@@ -1396,6 +1396,167 @@ class RotateTest(TilemapTestBase):
         self.assertEqual(self.level.angle, 0)
 
 
+class SetScaleTest(TilemapTestBase):
+    """level.set_scale(): the 4 x 2 ground layer of 16 x 16 squares, made
+    bigger or smaller around a point that stays in place."""
+
+    def setUp(self):
+        self.level = load_tile_map("level")
+        self.ground = self.level["ground"]
+
+    def assertOnGrid(self, level=None):
+        level = level or self.level
+        for tile in level["ground"]:
+            col, row = map_pos(tile)
+            self.assertEqual(tile.pos, level.map_to_pos(col, row), (col, row))
+            self.assertEqual(level.pos_to_map(*tile.pos), (col, row))
+            self.assertEqual((tile.width, tile.height), (level.tile_width, level.tile_height))
+
+    def test_scale(self):
+        self.assertEqual(self.level.scale, 1)
+        self.assertEqual(load_tile_map("level", scale=3).scale, 3)
+        self.level.set_scale(2, around=(0, 0))
+        self.assertEqual(self.level.scale, 2)
+
+    def test_scale_cannot_be_set(self):
+        with self.assertRaisesRegex(AttributeError, r"level.set_scale\(2, around=player\)"):
+            self.level.scale = 2
+
+    def test_tiles_grow_on_the_grid(self):
+        self.level.set_scale(2, around=(0, 0))
+        self.assertEqual((self.level.tile_width, self.level.tile_height), (32, 32))
+        self.assertEqual(self.ground.get_tile(2, 0).topleft, (64, 0))
+        self.assertOnGrid()
+
+    def test_tiles_shrink_on_the_grid(self):
+        self.level.set_scale(0.5, around=(0, 0))
+        self.assertEqual(self.ground.get_tile(3, 1).topleft, (24, 8))
+        self.assertOnGrid()
+
+    def test_scale_that_isnt_a_whole_number_leaves_no_gaps(self):
+        self.level.set_scale(1.3, around=(0, 0))
+        self.assertEqual(self.level.tile_width, 21)
+        self.assertEqual(self.ground.get_tile(3, 0).left - self.ground.get_tile(2, 0).left, 21)
+        self.assertOnGrid()
+
+    def test_the_point_around_stays_put(self):
+        self.level.x, self.level.y = 13, -4
+        self.level.set_scale(3, around=(40, 10))
+        # (40, 10) was 27, 14 pixels into the map, which is now 81, 42.
+        self.assertEqual((self.level.x, self.level.y), (40 - 81, 10 - 42))
+        self.assertOnGrid()
+
+    def test_actor_around_stays_in_its_place_on_the_map(self):
+        player = Actor(pygame.Surface((4, 6)), center=(40, 10))  # in square (2, 0)
+        tile = self.ground.get_tile(2, 0)
+        offset = (player.x - tile.x, player.y - tile.y)
+        self.level.set_scale(2, around=player)
+        self.assertEqual(player.pos, (40, 10))
+        self.assertEqual(self.level.pos_to_map(player.x, player.y), (2, 0))
+        self.assertEqual((player.x - tile.x, player.y - tile.y), (offset[0] * 2, offset[1] * 2))
+
+    def test_others_move_with_the_map_but_keep_their_size(self):
+        enemy = Actor(pygame.Surface((4, 6)), center=(40, 10))
+        self.level.set_scale(2, around=(0, 0), others=[enemy])
+        self.assertEqual(enemy.pos, (80, 20))
+        self.assertEqual((enemy.width, enemy.height), (4, 6))
+        self.level.set_scale(1, around=(0, 0), others=enemy)  # one Actor is fine too
+        self.assertEqual(enemy.pos, (40, 10))
+
+    def test_returns_how_many_times_bigger(self):
+        self.assertEqual(self.level.set_scale(3, around=(0, 0)), 3)
+        self.assertEqual(self.level.set_scale(1.5, around=(0, 0)), 0.5)
+
+    def test_scaling_back_puts_everything_back(self):
+        self.level.x, self.level.y = 13, -4
+        topleft = {map_pos(t): t.topleft for t in self.ground}
+        self.level.set_scale(2, around=(30, 7))
+        self.level.set_scale(1, around=(30, 7))
+        self.assertEqual({map_pos(t): t.topleft for t in self.ground}, topleft)
+        self.assertEqual((self.level.x, self.level.y), (13, -4))
+
+    def test_collisions_after_scaling(self):
+        self.level.set_scale(2, around=(0, 0))
+        player = Actor(pygame.Surface((4, 4)), center=self.level.map_to_pos(2, 1))
+        self.assertEqual(map_pos(self.ground[player.collidelist(self.ground)]), (2, 1))
+
+    def test_follow_uses_the_new_size(self):
+        player = Actor(pygame.Surface((4, 4)))
+        with mock.patch("pgzero.game.screen", pygame.Surface((32, 16))):
+            self.level.set_scale(2, around=(0, 0))
+            player.pos = self.level.map_to_pos(3, 1)  # the bottom right square
+            self.level.follow(player)
+        # The map is now 128 wide, so it stops with its right edge at the
+        # screen's, at -96. At its old size, 64, it would stop at -32.
+        self.assertEqual((self.level.x, self.level.y), (32 - 128, 8 - 48))
+
+    def test_around_left_out_keeps_the_middle_of_the_screen(self):
+        with mock.patch("pgzero.game.screen", pygame.Surface((200, 100))):
+            self.level.set_scale(2)
+        self.assertEqual((self.level.x, self.level.y), (100 - 200, 50 - 100))
+
+    def test_around_left_out_before_the_game_starts(self):
+        with mock.patch("pgzero.game.screen", None):
+            with self.assertRaisesRegex(RuntimeError, r"level.set_scale\(2, around=player\)"):
+                self.level.set_scale(2)
+        self.assertEqual(self.level.scale, 1)
+
+    def test_bad_scale(self):
+        with self.assertRaisesRegex(ValueError, "bigger than 0"):
+            self.level.set_scale(0, around=(0, 0))
+        with self.assertRaisesRegex(TypeError, "should be a number"):
+            self.level.set_scale("2", around=(0, 0))
+        with self.assertRaisesRegex(TypeError, "around should be an Actor"):
+            self.level.set_scale(2, around="player")
+        self.assertEqual(self.level.scale, 1)
+        self.assertOnGrid()
+
+    def test_a_layer_in_others_isnt_scaled_twice(self):
+        self.level.set_scale(2, around=(0, 0), others=self.ground)
+        self.assertOnGrid()
+
+    def test_tiles_moved_by_the_game_stay_moved(self):
+        tile = self.ground.get_tile(0, 0)
+        tile.y -= 3  # e.g. a moving platform part way along
+        self.level.set_scale(2, around=(0, 0))
+        self.assertEqual(tile.topleft, (0, -6))
+        self.level.set_scale(1, around=(0, 0))
+        self.assertEqual(tile.topleft, (0, -3))
+
+    def test_tile_made_bigger_keeps_its_difference(self):
+        tile = self.ground.get_tile(0, 0)
+        tile.scale = 2
+        self.level.set_scale(3, around=(0, 0))
+        self.assertEqual(tile.scale, 6)
+        self.assertEqual(self.ground.get_tile(2, 0).scale, 3)
+
+    def test_new_tiles_use_the_new_scale(self):
+        self.level.set_scale(2, around=(0, 0))
+        tile = self.ground.set_tile(1, 0, self.level.create_tile(0, 0, tileset="tiles"))
+        self.assertEqual(tile.width, 32)
+        self.assertEqual(tile.pos, self.level.map_to_pos(1, 0))
+
+    def test_scaling_a_turned_map(self):
+        for angle in [90, 180, 270]:
+            level = load_tile_map("level")
+            level.x, level.y = 13, -4
+            level.rotate(angle, around=(20, 30))
+            tile = level["ground"].get_tile(2, 1)
+            pos = tile.pos
+            level.set_scale(2, around=pos)
+            self.assertEqual(tile.pos, pos, angle)  # the square around stays put
+            self.assertOnGrid(level)
+
+    def test_scaling_finishes_a_turn_being_shown(self):
+        clock = Clock()
+        with mock.patch("pgzero.clock.clock", clock):
+            self.level.rotate(90, around=(0, 0), duration=0.5)
+            self.level.set_scale(2, around=(0, 0))
+        self.assertFalse(self.level.rotating)
+        self.assertEqual(self.level.angle, 90)
+        self.assertOnGrid()
+
+
 class GradualRotateTest(TilemapTestBase):
     """level.rotate(..., duration=...): the turn is shown gradually, and the
     map itself turns a whole quarter turn when it finishes. Each test has a

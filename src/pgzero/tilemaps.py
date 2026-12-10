@@ -877,6 +877,19 @@ class TileMap(Mapping):
             "level.rotate(90, around=player), which also says what to turn it around."
         )
 
+    @property
+    def scale(self):
+        """How big the map is drawn: the scale it was loaded with, or the
+        one last given to set_scale()."""
+        return self._scale
+
+    @scale.setter
+    def scale(self, scale):
+        raise AttributeError(
+            "A map's scale can't be set directly. To make the map bigger or smaller, use "
+            "level.set_scale(2, around=player), which also says what stays in place."
+        )
+
     def _to_screen(self, x, y):
         """The screen position of the point x, y pixels from the map's corner,
         before turning."""
@@ -1102,12 +1115,19 @@ class TileMap(Mapping):
             others.append(thing)
         self._turn_now(turn.angle, turn.pivot(), others)
 
-    def _pivot(self, around):
-        """The point that rotate() turns the map around."""
+    def _pivot(self, around, scaling=False):
+        """The point that rotate() turns the map around, or that set_scale()
+        keeps in place if scaling is True."""
         if around is None:
             from . import game
 
             if game.screen is None:
+                if scaling:
+                    raise RuntimeError(
+                        "level.set_scale() keeps the middle of the game window in place, so "
+                        "call it in start() or update(), or say what to keep in place, like "
+                        "level.set_scale(2, around=player)."
+                    )
                 raise RuntimeError(
                     "level.rotate() turns the map around the middle of the game window, so "
                     "call it in start() or update(), or say what to turn it around, like "
@@ -1126,6 +1146,81 @@ class TileMap(Mapping):
         _check_number("x", x)
         _check_number("y", y)
         return x, y
+
+    def set_scale(self, scale, around=None, others=()):
+        """Make the whole map bigger or smaller: scale is how big to draw it
+        compared to Tiled, like the scale given to load_tile_map(). It's the
+        new size, not a change, so set_scale(2) and then set_scale(1) puts
+        the map back to Tiled's size.
+
+        around is what stays in place: an Actor, which stays in the same
+        spot on the map, or an (x, y) position. Leave it out to keep the
+        middle of the screen in place.
+
+        Every Actor in the list others moves with the map, so it stays in the
+        same place in the world. Actors don't change size, so a game that
+        wants them to grow with the map changes their scale too, using what
+        set_scale() returns: how many times bigger the map got.
+
+        Changing the scale goes through every tile, so do it now and then,
+        like when a power-up starts and ends, not in every frame.
+        """
+        _check_scale(scale)
+        center_x, center_y = self._pivot(around, scaling=True)  # check around before changing anything
+        if isinstance(others, Actor):
+            others = [others]
+        # A layer of this map given by mistake is already scaled with the map.
+        others = [
+            thing
+            for thing in others
+            if not (isinstance(thing, Tile) and thing._layer is not None and thing._layer._map is self)
+        ]
+
+        # Finish showing a turn first, so the map is scaled the way it ends up.
+        self._update_turn()
+        if self._turning is not None:
+            self._finish_turn()
+
+        old_scale = self._scale
+        ratio = scale / old_scale
+        # The grid is in whole pixels, so its squares may not grow by exactly
+        # ratio. Use how much they really grow, so everything stays lined up.
+        grow_x = _scaled_size(self._map_tile_width, scale) / self.tile_width
+        grow_y = _scaled_size(self._map_tile_height, scale) / self.tile_height
+
+        def grow(x, y):
+            """Move the point x, y on the screen to where it is on the
+            scaled map, keeping center_x, center_y in place."""
+            # Measure in the map's own directions, since a turned map grows
+            # sideways on the screen in its turned directions.
+            mx, my = _turn(x - center_x, y - center_y, -self._angle)
+            tx, ty = _turn(mx * grow_x, my * grow_y, self._angle)
+            return center_x + tx, center_y + ty
+
+        # Tiles the game has moved off their squares stay that far off,
+        # scaled with the map, like a moving platform part way along.
+        moved = {}
+        for layer in self._layers.values():
+            for tile in layer._tiles.values():
+                left, top = self._square_topleft(tile.map_col, tile.map_row)
+                if tile.left != left or tile.top != top:
+                    moved[tile] = (tile.left - left, tile.top - top)
+
+        self._x, self._y = grow(self._x, self._y)
+        self._scale = scale
+        for layer in self._layers.values():
+            for tile in layer._tiles.values():
+                # A tile the game made a different size keeps its difference.
+                tile.scale = scale if tile.scale == old_scale else tile.scale * ratio
+                tile._place(tile.map_col, tile.map_row)
+                if tile in moved:
+                    dx, dy = moved[tile]
+                    gx, gy = grow(center_x + dx, center_y + dy)
+                    tile.left += gx - center_x
+                    tile.top += gy - center_y
+        for thing in others:
+            thing.pos = grow(*thing.pos)
+        return ratio
 
     def draw(self):
         """Draw every visible layer, in order."""
